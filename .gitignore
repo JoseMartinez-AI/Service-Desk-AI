@@ -1,0 +1,12 @@
+# Entorno virtual y caché de Python
+my_env/
+__pycache__/
+*.py[cod]
+
+# Base de datos y archivos reales o generados en ejecución (Ley N.° 29733)
+data/input_tickets.csv
+data/servicedesk.db
+data/tickets_limpios.csv
+data/tickets_categorizados_*.csv
+data/tickets_rechazados.csv
+data/upload_*.csv

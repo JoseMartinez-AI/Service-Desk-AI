@@ -1,0 +1,41 @@
+{
+  "categorias": [
+    "Antivirus",
+    "Aplicaciones",
+    "Correo Electrónico",
+    "Crear/Modificar Funcionalidad",
+    "Cuenta de red y correo",
+    "Equipos y accesorios microinformáticos",
+    "Eventos de Seguridad",
+    "Filtro y contenido Web",
+    "Infraestructura",
+    "IaaS",
+    "Nuevo usuario Orygen",
+    "OneDrive",
+    "Otros incidentes",
+    "Otros requerimientos",
+    "Radio Comunicaciones",
+    "Red Cableada",
+    "Red Wifi",
+    "Servicios",
+    "Sharepoint",
+    "Software",
+    "Soporte",
+    "Teams",
+    "Telefonía"
+  ],
+  "categorias_otros": [
+    "Otros incidentes",
+    "Otros requerimientos"
+  ],
+  "equivalencias": {
+    "laaS": "IaaS",
+    "laas": "IaaS",
+    "iaas": "IaaS",
+    "PaaS": "IaaS",
+    "paas": "IaaS",
+    "Inconvenientes en aplicaciones": "Aplicaciones",
+    "Equipos de Salas de Reuniones": "Equipos y accesorios microinformáticos",
+    "Internet": "Red Wifi"
+  }
+}
