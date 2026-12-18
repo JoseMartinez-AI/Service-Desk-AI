@@ -17,6 +17,7 @@ try:
     from .config import (
         CATEGORIAS_DEFAULT,
         CATEGORIAS_OTROS,
+        MAX_PALABRAS_DESC,
         MIN_PALABRAS_UTILES,
         NO_ASIGNADO,
         configurar_logging,
@@ -25,6 +26,7 @@ except ImportError:
     from modules.config import (
         CATEGORIAS_DEFAULT,
         CATEGORIAS_OTROS,
+        MAX_PALABRAS_DESC,
         MIN_PALABRAS_UTILES,
         NO_ASIGNADO,
         configurar_logging,
@@ -80,7 +82,7 @@ _RE_MAILTO = re.compile(r"\[?mailto:[^\s,;>\]]+\]?", re.IGNORECASE)
 _RE_EMAIL = re.compile(r"\[?[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\]?")
 _RE_IP = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _RE_DNI_ETIQUETADO = re.compile(r"\b(?:DNI|CE|RUC|DOC|ID)\s*[:#\-]?\s*[A-Z]{0,2}\d{7,12}\b", re.IGNORECASE)
-_RE_COD_PE = re.compile(r"\bPE\d{8,12}\b", re.IGNORECASE)
+_RE_COD_PE = re.compile(r"\bPE\s*[:#\-]?\s*\d{7,12}\b", re.IGNORECASE)
 _RE_TELEFONO = re.compile(r"(?:\+?51[\s\-]?)?\b9\d{2}[\s\-]?\d{3}[\s\-]?\d{3}\b|\b\d{9,11}\b")
 _RE_SALUDOS = re.compile(
     r"\b(?:buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|estimad[oa]s?|saludos\s+cordiales|muchas\s+gracias|gracias\s+de\s+antemano)\b[,.:;]*",
@@ -117,9 +119,14 @@ def _limpiar_texto(texto: str, aplicar_pii: bool = True) -> str:
     texto = unicodedata.normalize("NFKC", texto)
     texto = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", texto)
     if aplicar_pii:
+        # Primero enlaces Jira que usan '|', luego normalizar símbolos y aplicar regex PII
+        texto = _RE_JIRA_LINK_MAIL.sub("[EMAIL]", texto)
+        texto = re.sub(r"[^\w\sáéíóúÁÉÍÓÚñÑüÜ.,;:()\-\/@#%&¿?¡!\[\]]", " ", texto)
+        texto = re.sub(r"\s+", " ", texto)
         texto = enmascarar_pii(texto)
         texto = _RE_SALUDOS.sub(" ", texto)
-    texto = re.sub(r"[^\w\sáéíóúÁÉÍÓÚñÑüÜ.,;:()\-\/@#%&¿?¡!\[\]]", " ", texto)
+    else:
+        texto = re.sub(r"[^\w\sáéíóúÁÉÍÓÚñÑüÜ.,;:()\-\/@#%&¿?¡!\[\]]", " ", texto)
     texto = re.sub(r"\s+", " ", texto)
     return texto.strip()
 
@@ -198,32 +205,23 @@ def _cargar_taxonomia(ruta_categorias: str = None) -> tuple[set[str], dict[str, 
     return categorias_validas, equivalencias_lower
 
 
-def limpiar_csv(
-    ruta_csv: str,
-    ruta_salida: str = None,
-    ruta_categorias: str = None,
-    validar_estricto: bool = False,
-) -> pd.DataFrame:
-    """
-    Proceso principal de limpieza, validación estructural, enmascaramiento PII
-    y normalización taxonómica.
+def _truncar_palabras(texto: str, max_palabras: int = MAX_PALABRAS_DESC) -> tuple[str, bool]:
+    """Trunca descripciones extremadamente largas (logs/hilos pegados) a max_palabras."""
+    if not texto:
+        return "", False
+    palabras = texto.split()
+    if len(palabras) > max_palabras:
+        return " ".join(palabras[:max_palabras]), True
+    return texto, False
 
-    Args:
-        ruta_csv: Ruta al archivo CSV original.
-        ruta_salida: Si se proporciona, guarda el CSV limpio en esa ruta.
-        ruta_categorias: Ruta opcional al JSON de categorías y equivalencias.
-        validar_estricto: Si True, lanza ValueError si faltan columnas obligatorias.
 
-    Returns:
-        DataFrame limpio con columnas estandarizadas y metadatos en `.attrs`.
-    """
+def cargar_csv_raw(ruta_csv: str) -> pd.DataFrame:
+    """Valida extensión .csv, detecta encoding y carga el DataFrame crudo."""
     ruta_path = Path(ruta_csv)
     if ruta_path.suffix.lower() != ".csv":
         raise ValueError(f"Formato no soportado '{ruta_path.suffix}'. Solo se aceptan archivos .csv")
 
     logger.info(f"Cargando CSV: {ruta_csv}")
-
-    # --- Carga con detección de encoding ---
     for encoding in ["utf-8", "utf-8-sig", "latin-1", "cp1252"]:
         try:
             df_raw = pd.read_csv(ruta_csv, encoding=encoding, low_memory=False)
@@ -238,7 +236,16 @@ def limpiar_csv(
 
     if df_raw.empty:
         raise ValueError("El archivo CSV está vacío.")
+    return df_raw
 
+
+def limpiar_dataframe(
+    df_raw: pd.DataFrame,
+    ruta_salida: str = None,
+    ruta_categorias: str = None,
+    validar_estricto: bool = False,
+) -> pd.DataFrame:
+    """Aplica controles de calidad, enmascaramiento PII, equivalencias y truncado sobre df_raw."""
     # --- Detectar y validar columnas ---
     mapeo_columnas = _detectar_columnas(df_raw)
     faltantes_obligatorias = [c for c in COLUMNAS_OBLIGATORIAS if c not in mapeo_columnas]
@@ -272,6 +279,13 @@ def limpiar_csv(
     for col in ["Resumen", "Descripción", "Solución"]:
         if col in df_limpio.columns:
             df_limpio[col] = df_limpio[col].apply(lambda v: _limpiar_texto(v, aplicar_pii=True))
+
+    # --- Control de outliers: truncar descripciones extremadamente largas ---
+    truncados = df_limpio["Descripción"].apply(_truncar_palabras)
+    df_limpio["Descripción"] = truncados.apply(lambda x: x[0])
+    outliers_truncados = int(truncados.apply(lambda x: x[1]).sum())
+    if outliers_truncados > 0:
+        logger.info(f"Outliers de texto truncados a {MAX_PALABRAS_DESC} palabras: {outliers_truncados}")
 
     # Categoría y subcategoría (sin alterar texto con regex PII)
     for col in ["Categoria", "Subcategoria"]:
@@ -374,6 +388,7 @@ def limpiar_csv(
     df_limpio.attrs["rechazados"] = df_rechazados
     df_limpio.attrs["categorias_sin_equivalencia"] = categorias_sin_equivalencia
     df_limpio.attrs["columnas_faltantes"] = faltantes_obligatorias
+    df_limpio.attrs["outliers_truncados"] = outliers_truncados
 
     if ruta_salida:
         Path(ruta_salida).parent.mkdir(parents=True, exist_ok=True)
@@ -384,6 +399,22 @@ def limpiar_csv(
             df_rechazados.to_csv(ruta_rej, index=False, encoding="utf-8-sig")
 
     return df_limpio
+
+
+def limpiar_csv(
+    ruta_csv: str,
+    ruta_salida: str = None,
+    ruta_categorias: str = None,
+    validar_estricto: bool = False,
+) -> pd.DataFrame:
+    """Carga un CSV y ejecuta limpieza, validación estructural, enmascaramiento PII y truncado."""
+    df_raw = cargar_csv_raw(ruta_csv)
+    return limpiar_dataframe(
+        df_raw,
+        ruta_salida=ruta_salida,
+        ruta_categorias=ruta_categorias,
+        validar_estricto=validar_estricto,
+    )
 
 
 def generar_resumen_limpieza(df: pd.DataFrame) -> dict:

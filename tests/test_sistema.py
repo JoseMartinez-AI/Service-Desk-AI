@@ -13,13 +13,14 @@ import pandas as pd
 
 from generar_datos_demo import generar_dataset_demo
 from modules.base_datos import GestorDB
+from modules.data_profile import generar_data_profile, perfil_a_dataframes
 from modules.ia_categorizacion import CategorizadorIA, procesar_dataset
 from modules.kpis import (
     calcular_todos_kpis,
     evaluar_contra_ground_truth,
     kpis_por_grupo_y_persona,
 )
-from modules.limpieza import enmascarar_pii, limpiar_csv
+from modules.limpieza import enmascarar_pii, limpiar_csv, limpiar_dataframe
 from modules.pipeline import ejecutar_pipeline
 
 
@@ -222,9 +223,11 @@ class TestBaseDatosYMigracion(unittest.TestCase):
         db = GestorDB(str(db_path))
         with sqlite3.connect(db_path) as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(tickets)").fetchall()}
+            cols_ses = {r[1] for r in conn.execute("PRAGMA table_info(sesiones)").fetchall()}
         self.assertIn("grupo_resolutor", cols)
         self.assertIn("persona_asignada", cols)
         self.assertIn("tiempo_proceso_ms", cols)
+        self.assertIn("data_profile_json", cols_ses)
 
         # Probar HU-09 con copia temporal de categorias.json
         cat_tmp = self.tmp_dir / "categorias.json"
@@ -313,6 +316,77 @@ class TestKPIsYPipelineEndToEnd(unittest.TestCase):
         )
         self.assertEqual(eval_gt["total_evaluados"], 60)
         self.assertIn("precision_validador_obj1_pct", eval_gt)
+
+        # Validar persistencia del Data Profile en sesiones
+        dp_db = db.obtener_data_profile_sesion(res["sesion_id"])
+        self.assertEqual(dp_db["resumen_general"]["total_filas"], 60)
+        self.assertEqual(dp_db["auditoria_pii"]["total_hallazgos_despues"], 0)
+
+        # Validar eliminación en cascada de la sesión y reinicio del contador
+        borrado = db.eliminar_sesion(res["sesion_id"])
+        self.assertEqual(borrado["sesion_eliminada"], 1)
+        self.assertEqual(borrado["tickets_eliminados"], 60)
+        self.assertTrue(db.obtener_sesiones().empty)
+        self.assertTrue(db.obtener_tickets_sesion(res["sesion_id"]).empty)
+        self.assertTrue(db.obtener_kpis_sesion(res["sesion_id"]).empty)
+        self.assertTrue(db.obtener_sugerencias(sesion_id=res["sesion_id"]).empty)
+
+
+class TestDataProfile(unittest.TestCase):
+    def test_detecta_anomalias_pii_outliers_y_acciones(self):
+        texto_largo = " ".join(["servidor"] * 520)
+        df_raw = pd.DataFrame([
+            {
+                "Clave de incidencia": "ITSM-100",
+                "Resumen": "Falla en acceso",
+                "Descripción": f"Correo test@empresa.com Tel 987654321 DNI 44556677 IP 10.0.0.1 {texto_largo}",
+                "Solución": "",
+                "Estado": "pendiente",
+                "Prioridad": "Medium",
+                "Tipo de Incidencia": "[System] Incident",
+                "Categoría.1": "laaS",
+                "Subcategoría": "No aplica",
+                "Grupo resolutor (etiqueta)": "MDA-N01-DEMO",
+                "Persona asignada": "Ana Torres (Demo)",
+                "Creada": "10/05/2026 10:00",
+                "Resuelta": "09/05/2026 09:00",  # inconsistencia temporal
+            },
+            {
+                "Clave de incidencia": "BADKEY",
+                "Resumen": "Subtarea",
+                "Descripción": "Ticket de subtarea sin categoría asignada.",
+                "Solución": "",
+                "Estado": "Cerrado",
+                "Prioridad": "P2",
+                "Tipo de Incidencia": "Subtarea",
+                "Categoría.1": None,
+                "Subcategoría": None,
+                "Grupo resolutor (etiqueta)": None,
+                "Persona asignada": "Carlos Mendoza (Demo)",
+                "Creada": "10/05/2026 10:00",
+                "Resuelta": "10/05/2026 12:00",
+            },
+        ])
+        df_limpio = limpiar_dataframe(df_raw)
+        self.assertEqual(df_limpio.attrs["outliers_truncados"], 1)
+        self.assertLessEqual(len(df_limpio.loc[0, "Descripción"].split()), 500)
+
+        profile = generar_data_profile(df_raw, df_limpio=df_limpio)
+        res = profile["resumen_general"]
+        self.assertGreaterEqual(res["quality_score"], 0.0)
+        self.assertLessEqual(res["quality_score"], 100.0)
+        self.assertEqual(profile["controles_formato"]["claves_formato_invalido"], 1)
+        self.assertEqual(profile["controles_formato"]["prioridades_atipicas"], {"Medium": 1})
+        self.assertEqual(profile["controles_formato"]["fechas"]["inconsistencias_resuelta_menor_creada"], 1)
+        self.assertEqual(profile["calidad_texto"]["outliers_mayores_max_palabras"], 1)
+        self.assertGreater(profile["auditoria_pii"]["total_hallazgos_antes"], 0)
+        self.assertEqual(profile["auditoria_pii"]["total_hallazgos_despues"], 0)
+        self.assertEqual(len(profile["tabla_cruzada_tipo"]), 2)
+        self.assertGreater(len(profile["acciones_recomendadas"]), 0)
+
+        dfs = perfil_a_dataframes(profile)
+        self.assertFalse(dfs["columnas"].empty)
+        self.assertFalse(dfs["acciones"].empty)
 
 
 if __name__ == "__main__":

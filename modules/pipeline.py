@@ -12,15 +12,17 @@ import pandas as pd
 try:
     from .base_datos import GestorDB
     from .config import DATA_DIR, DB_DEFAULT, UMBRAL_PRECISION, configurar_logging
+    from .data_profile import generar_data_profile
     from .ia_categorizacion import CategorizadorIA, generar_resumen_ia
     from .kpis import calcular_todos_kpis, kpis_a_dataframe
-    from .limpieza import generar_resumen_limpieza, limpiar_csv
+    from .limpieza import cargar_csv_raw, generar_resumen_limpieza, limpiar_dataframe
 except ImportError:
     from modules.base_datos import GestorDB
     from modules.config import DATA_DIR, DB_DEFAULT, UMBRAL_PRECISION, configurar_logging
+    from modules.data_profile import generar_data_profile
     from modules.ia_categorizacion import CategorizadorIA, generar_resumen_ia
     from modules.kpis import calcular_todos_kpis, kpis_a_dataframe
-    from modules.limpieza import generar_resumen_limpieza, limpiar_csv
+    from modules.limpieza import cargar_csv_raw, generar_resumen_limpieza, limpiar_dataframe
 
 configurar_logging()
 logger = logging.getLogger("PIPELINE")
@@ -49,19 +51,28 @@ def ejecutar_pipeline(
             callback_progreso(paso, pasos_total, mensaje)
 
     # ================================================================
-    # PASO 1: Limpieza, validación y enmascaramiento PII
+    # PASO 1: Data Profile, Limpieza, Validación y Enmascaramiento PII
     # ================================================================
-    _progreso(1, "Limpiando, validando esquema y enmascarando PII...")
+    _progreso(1, "Perfilando, limpiando, validando esquema y enmascarando PII...")
     dir_salida = Path(ruta_csv_salida).parent if ruta_csv_salida else RUTA_DATOS
     ruta_csv_limpio = str(dir_salida / "tickets_limpios.csv")
-    df_limpio = limpiar_csv(
-        ruta_csv_entrada,
+    df_raw = cargar_csv_raw(ruta_csv_entrada)
+    df_limpio = limpiar_dataframe(
+        df_raw,
         ruta_salida=ruta_csv_limpio,
         ruta_categorias=ruta_categorias,
     )
+    data_profile = generar_data_profile(
+        df_raw,
+        df_limpio=df_limpio,
+        ruta_categorias=ruta_categorias,
+    )
     resumen_limpieza = generar_resumen_limpieza(df_limpio)
+    resumen_limpieza["quality_score"] = data_profile["resumen_general"]["quality_score"]
     df_rechazados = df_limpio.attrs.get("rechazados", pd.DataFrame())
-    logger.info(f"  → {len(df_limpio)} tickets listos para procesamiento IA")
+    logger.info(
+        f"  → {len(df_limpio)} tickets listos | Quality Score: {resumen_limpieza['quality_score']}/100"
+    )
 
     # ================================================================
     # PASO 2: Procesamiento IA por lotes
@@ -89,6 +100,7 @@ def ejecutar_pipeline(
         resumen=resumen_completo,
         modelo=resumen_ia.get("modelo_usado"),
         umbral=UMBRAL_PRECISION,
+        data_profile=data_profile,
     )
     db.guardar_sugerencias(sesion_id, sugerencias_hu06)
 
@@ -145,6 +157,7 @@ def ejecutar_pipeline(
         "df_final": df_resultado,
         "df_kpis": df_kpis,
         "df_rechazados": df_rechazados,
+        "data_profile": data_profile,
         "sugerencias_hu06": sugerencias_hu06,
         "sesion_id": sesion_id,
         "kpis": lista_kpis,

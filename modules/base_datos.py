@@ -53,6 +53,13 @@ class GestorDB:
                 conn.execute(f"ALTER TABLE tickets ADD COLUMN {col} {tipo}")
                 logger.info(f"Migración DB: columna '{col}' agregada a 'tickets'")
 
+    def _migrar_columnas_sesiones(self, conn: sqlite3.Connection) -> None:
+        """Agrega columna data_profile_json a sesiones si la tabla ya existía."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(sesiones)").fetchall()}
+        if "data_profile_json" not in cols:
+            conn.execute("ALTER TABLE sesiones ADD COLUMN data_profile_json TEXT DEFAULT '{}'")
+            logger.info("Migración DB: columna 'data_profile_json' agregada a 'sesiones'")
+
     def _inicializar_tablas(self):
         """Crea todas las tablas si no existen y ejecuta migraciones seguras."""
         with self._conectar() as conn:
@@ -65,7 +72,8 @@ class GestorDB:
                     total_tickets INTEGER,
                     modelo_usado TEXT,
                     umbral_precision REAL,
-                    resumen_json TEXT
+                    resumen_json TEXT,
+                    data_profile_json TEXT DEFAULT '{}'
                 );
 
                 -- Tickets procesados
@@ -126,6 +134,7 @@ class GestorDB:
                 );
             """)
 
+            self._migrar_columnas_sesiones(conn)
             self._migrar_columnas_tickets(conn)
 
             conn.executescript("""
@@ -148,6 +157,7 @@ class GestorDB:
         resumen: dict,
         modelo: str = None,
         umbral: float = 0.80,
+        data_profile: dict = None,
     ) -> int:
         """Guarda una sesión completa de procesamiento de forma masiva."""
         fecha = datetime.now().isoformat()
@@ -157,8 +167,8 @@ class GestorDB:
             cur = conn.execute(
                 """INSERT INTO sesiones
                    (fecha_procesamiento, archivo_origen, total_tickets, modelo_usado,
-                    umbral_precision, resumen_json)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                    umbral_precision, resumen_json, data_profile_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
                     fecha,
                     archivo_origen,
@@ -166,6 +176,7 @@ class GestorDB:
                     modelo_real,
                     umbral,
                     json.dumps(resumen, ensure_ascii=False),
+                    json.dumps(data_profile or {}, ensure_ascii=False),
                 ),
             )
             sesion_id = cur.lastrowid
@@ -348,6 +359,20 @@ class GestorDB:
                 "SELECT * FROM kpis WHERE sesion_id = ?", conn, params=(sesion_id,)
             )
 
+    def obtener_data_profile_sesion(self, sesion_id: int) -> dict:
+        """Retorna el Data Profile JSON almacenado para una sesión."""
+        with self._conectar() as conn:
+            row = conn.execute(
+                "SELECT data_profile_json FROM sesiones WHERE id = ?",
+                (sesion_id,),
+            ).fetchone()
+        if not row or not row["data_profile_json"]:
+            return {}
+        try:
+            return json.loads(row["data_profile_json"])
+        except Exception:
+            return {}
+
     def obtener_evolucion_kpis(self, kpi_nombre: str) -> pd.DataFrame:
         """Retorna la evolución temporal de un KPI específico."""
         with self._conectar() as conn:
@@ -359,3 +384,36 @@ class GestorDB:
                 conn,
                 params=(kpi_nombre,),
             )
+
+    def eliminar_sesion(self, sesion_id: int) -> dict:
+        """
+        Elimina una sesión y todos sus registros asociados (sugerencias HU-06,
+        KPIs y tickets), ajustando el autoincremento para reutilizar el ID
+        cuando se elimina la última sesión.
+        """
+        with self._conectar() as conn:
+            c_sug = conn.execute(
+                "DELETE FROM sugerencias_categorias WHERE sesion_id = ?", (sesion_id,)
+            ).rowcount
+            c_kpi = conn.execute("DELETE FROM kpis WHERE sesion_id = ?", (sesion_id,)).rowcount
+            c_tkt = conn.execute("DELETE FROM tickets WHERE sesion_id = ?", (sesion_id,)).rowcount
+            c_ses = conn.execute("DELETE FROM sesiones WHERE id = ?", (sesion_id,)).rowcount
+
+            # Ajustar sqlite_sequence al MAX(id) actual de cada tabla
+            for tabla in ("sesiones", "tickets", "kpis", "sugerencias_categorias"):
+                max_id = conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {tabla}").fetchone()[0]
+                conn.execute(
+                    "UPDATE sqlite_sequence SET seq = ? WHERE name = ?",
+                    (max_id, tabla),
+                )
+
+        logger.info(
+            f"Sesión {sesion_id} eliminada ({c_tkt} tickets, {c_kpi} KPIs, {c_sug} sugerencias)."
+        )
+        return {
+            "sesion_id": sesion_id,
+            "sesion_eliminada": c_ses,
+            "tickets_eliminados": c_tkt,
+            "kpis_eliminados": c_kpi,
+            "sugerencias_eliminadas": c_sug,
+        }

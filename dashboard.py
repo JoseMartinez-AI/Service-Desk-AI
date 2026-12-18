@@ -6,6 +6,7 @@ caché de consultas SQLite y pantalla de revisión HU-09.
 """
 
 import io
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -20,10 +21,12 @@ sys.path.insert(0, str(ROOT))
 
 from modules.base_datos import GestorDB
 from modules.config import DATA_DIR, DB_DEFAULT, UMBRAL_PRECISION
+from modules.data_profile import generar_data_profile, perfil_a_dataframes
 from modules.kpis import (
     calcular_todos_kpis,
     kpis_por_grupo_y_persona,
 )
+from modules.limpieza import cargar_csv_raw, limpiar_dataframe
 from modules.pipeline import ejecutar_pipeline
 
 DATA_DIR.mkdir(exist_ok=True)
@@ -77,50 +80,77 @@ html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
 .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
 
 .kpi-card {
-    background: white;
+    background: #FFFFFF;
     border-radius: 16px;
-    padding: 1.2rem 1rem;
+    padding: 1.1rem 0.8rem;
     text-align: center;
     border-left: 5px solid #2980B9;
-    box-shadow: 0 2px 12px rgba(0,0,0,0.07);
+    box-shadow: 0 2px 12px rgba(0,0,0,0.08);
     margin-bottom: 0.5rem;
+    min-height: 150px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
     transition: transform 0.2s;
 }
 .kpi-card:hover { transform: translateY(-2px); }
 .kpi-value {
-    font-size: 2.0rem;
+    font-size: 1.65rem;
     font-weight: 800;
-    line-height: 1.1;
+    line-height: 1.15;
     margin: 0.3rem 0;
+    white-space: nowrap;
 }
 .kpi-label {
-    font-size: 0.75rem;
-    font-weight: 600;
-    color: #7F8C8D;
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: #5D6D7E;
     text-transform: uppercase;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.4px;
 }
-.kpi-sub { font-size: 0.72rem; color: #95A5A6; margin-top: 0.3rem; }
+.kpi-sub { font-size: 0.72rem; color: #7F8C8D; margin-top: 0.25rem; }
 
 .section-header {
     font-size: 1.1rem;
     font-weight: 700;
-    color: #1E3A5F;
-    margin: 1rem 0 0.5rem 0;
+    color: #3498DB;
+    margin: 1rem 0 0.6rem 0;
     padding-bottom: 0.3rem;
     border-bottom: 2px solid #2980B9;
 }
 
 .alert-info {
     background: #EBF5FB;
+    color: #1E3A5F !important;
     border-left: 4px solid #2980B9;
-    padding: 0.8rem 1rem;
+    padding: 0.85rem 1rem;
     border-radius: 0 8px 8px 0;
     margin: 0.5rem 0;
     font-size: 0.85rem;
+    line-height: 1.45;
+}
+.alert-info * { color: #1E3A5F !important; }
+
+[data-testid="stMetric"] {
+    background-color: #FFFFFF !important;
+    border-radius: 12px;
+    padding: 0.85rem 1rem;
+    border-left: 4px solid #2980B9;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.08);
+}
+[data-testid="stMetric"],
+[data-testid="stMetric"] label,
+[data-testid="stMetric"] p,
+[data-testid="stMetricLabel"],
+[data-testid="stMetricLabel"] *,
+[data-testid="stMetricValue"],
+[data-testid="stMetricValue"] * {
+    color: #1E3A5F !important;
+}
+[data-testid="stMetricValue"] {
+    font-weight: 800 !important;
 }
 
-.stMetric > div { background: white; border-radius: 12px; padding: 0.8rem; }
 .stProgress > div > div { background: #2980B9 !important; }
 section[data-testid="stSidebar"] { background-color: #1E3A5F !important; }
 section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
@@ -128,8 +158,17 @@ section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] *,
 section[data-testid="stSidebar"] .stRadio label,
 section[data-testid="stSidebar"] .stRadio p,
 section[data-testid="stSidebar"] .stSelectbox label,
+section[data-testid="stSidebar"] .stCheckbox label,
 section[data-testid="stSidebar"] .stCaption { color: #FFFFFF !important; }
-section[data-testid="stSidebar"] div[data-baseweb="select"] * { color: #1E3A5F !important; }
+section[data-testid="stSidebar"] .stButton button {
+    background-color: #C0392B !important;
+    color: #FFFFFF !important;
+    border: none !important;
+}
+section[data-testid="stSidebar"] .stButton button:disabled {
+    background-color: #566573 !important;
+    color: #D5DBDB !important;
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -161,6 +200,11 @@ def cargar_kpis_sesion(sesion_id: int) -> pd.DataFrame:
 @st.cache_data(ttl=300)
 def cargar_sugerencias(sesion_id: int = None, estado: str = None) -> pd.DataFrame:
     return get_db().obtener_sugerencias(sesion_id=sesion_id, estado=estado)
+
+
+@st.cache_data(ttl=300)
+def cargar_data_profile_sesion(sesion_id: int) -> dict:
+    return get_db().obtener_data_profile_sesion(sesion_id)
 
 
 def kpi_card(valor, label, sub="", color=COLORS["secondary"], icon="📊"):
@@ -232,6 +276,7 @@ def render_sidebar():
             [
                 "🏠 Dashboard Principal",
                 "📤 Procesar CSV",
+                "🩺 Calidad de Datos",
                 "🔍 Explorar Tickets",
                 "🏷️ Revisar Sugerencias",
                 "📊 KPIs Detallados",
@@ -256,6 +301,22 @@ def render_sidebar():
             umbral_activo = int(float(fila_sel.get("umbral_precision", UMBRAL_PRECISION)) * 100)
             st.caption(f"Archivo: {Path(str(fila_sel.get('archivo_origen', ''))).name}")
 
+            with st.expander("🗑️ Eliminar sesión", expanded=False):
+                confirmar = st.checkbox(
+                    f"Confirmar eliminación de Sesión #{sesion_id}",
+                    key=f"chk_del_{sesion_id}",
+                )
+                if st.button(
+                    f"Eliminar Sesión #{sesion_id}",
+                    disabled=not confirmar,
+                    use_container_width=True,
+                    key=f"btn_del_{sesion_id}",
+                ):
+                    get_db().eliminar_sesion(sesion_id)
+                    st.cache_data.clear()
+                    st.toast(f"Sesión #{sesion_id} eliminada correctamente.")
+                    st.rerun()
+
         st.markdown("<hr style='border-color:#2980B9'>", unsafe_allow_html=True)
         st.caption(f"🤖 Motor: {modelo_activo}\n🎯 Umbral: {umbral_activo}%")
 
@@ -269,8 +330,8 @@ def render_sidebar():
 def page_procesar():
     st.title("📤 Cargar y Procesar CSV")
     st.markdown(
-        "Sube el archivo CSV de tickets para ejecutar limpieza, enmascaramiento PII (Ley 29733), "
-        "auditoría IA y cálculo de KPIs."
+        "Flujo guiado en **3 etapas**: **(1)** Diagnóstico *Data Profile* y recomendaciones → "
+        "**(2)** Revisión de limpieza y correcciones automáticas → **(3)** Categorización IA y resultados."
     )
 
     col1, col2 = st.columns([2, 1])
@@ -295,19 +356,91 @@ def page_procesar():
 
     if archivo:
         raw_bytes = archivo.getvalue()
-        df_preview = None
-        for enc in ["utf-8", "utf-8-sig", "latin-1", "cp1252"]:
+        cache_key = f"{archivo.name}:{len(raw_bytes)}"
+
+        # Calcular vista previa + Data Profile una sola vez por archivo (en memoria)
+        if st.session_state.get("upload_cache_key") != cache_key:
             try:
-                df_preview = pd.read_csv(io.BytesIO(raw_bytes), nrows=5, encoding=enc, on_bad_lines="skip")
-                break
-            except Exception:
-                continue
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    ruta_tmp = str(Path(tmp_dir) / archivo.name)
+                    with open(ruta_tmp, "wb") as f:
+                        f.write(raw_bytes)
+                    df_raw_prev = cargar_csv_raw(ruta_tmp)
+                df_limp_prev = limpiar_dataframe(df_raw_prev)
+                dp_prev = generar_data_profile(df_raw_prev, df_limpio=df_limp_prev)
+                st.session_state["upload_cache_key"] = cache_key
+                st.session_state["upload_df_preview"] = df_raw_prev.head(5)
+                st.session_state["upload_dp"] = dp_prev
+                st.session_state["upload_outliers_trunc"] = int(df_limp_prev.attrs.get("outliers_truncados", 0))
+                st.session_state["upload_rechazados_prev"] = df_limp_prev.attrs.get("rechazados", pd.DataFrame())
+                st.session_state["upload_insuf_prev"] = int(df_limp_prev["Texto_Insuficiente"].sum())
+                st.session_state["upload_limpio_csv"] = df_limp_prev.to_csv(index=False).encode("utf-8-sig")
+                st.session_state["upload_error"] = None
+            except Exception as e:
+                st.session_state["upload_cache_key"] = cache_key
+                st.session_state["upload_error"] = str(e)
 
-        if df_preview is not None:
-            st.markdown("**Vista previa del archivo:**")
-            st.dataframe(df_preview, use_container_width=True)
+        if st.session_state.get("upload_error"):
+            st.error(f"❌ No se pudo perfilar el CSV: {st.session_state['upload_error']}")
+            return
 
-        if st.button("🚀 Iniciar Análisis IA", type="primary", use_container_width=True):
+        df_preview = st.session_state["upload_df_preview"]
+        dp = st.session_state["upload_dp"]
+        res_dp = dp["resumen_general"]
+        pii_dp = dp.get("auditoria_pii", {})
+        tax_dp = dp.get("taxonomia", {})
+        dfs_dp = perfil_a_dataframes(dp)
+
+        # ── ETAPA 1: Vista previa + Data Profile + Recomendaciones ──────────
+        seccion("Etapa 1 · Diagnóstico de Calidad (Data Profile) y Recomendaciones")
+        with st.expander("👀 Vista previa de las primeras 5 filas (archivo original)", expanded=False):
+            st.dataframe(df_preview, use_container_width=True, hide_index=True)
+
+        score_val = float(res_dp.get("quality_score", 0.0))
+        score_color = COLORS["accent"] if score_val >= 85 else (COLORS["warning"] if score_val >= 65 else COLORS["danger"])
+        p1, p2, p3, p4, p5 = st.columns(5)
+        with p1: kpi_card(f"{score_val:.1f}/100", "Quality Score", "índice global", score_color, "🏅")
+        with p2: kpi_card(f"{res_dp.get('total_filas', 0):,}", "Filas / Cols", f"{res_dp.get('total_columnas', 0)} columnas", COLORS["primary"], "🗂️")
+        with p3: kpi_card(f"{res_dp.get('completitud_clave_media_pct', 0):.1f}%", "Completitud Clave", "cols. principales", COLORS["accent"], "✅")
+        with p4: kpi_card(f"{pii_dp.get('total_hallazgos_antes', 0):,} → {pii_dp.get('total_hallazgos_despues', 0):,}", "PII Detectada", "antes → limpia", COLORS["accent"], "🔒")
+        with p5: kpi_card(f"{tax_dp.get('tickets_otros', 0):,}", "Tickets 'Otros'", f"{tax_dp.get('pct_otros_total', 0)}% del total", COLORS["warning"], "⚠️")
+
+        tab_rec, tab_col, tab_fix = st.tabs([
+            "🛠️ Acciones Recomendadas",
+            "📋 Perfil por Columna",
+            "🧹 Etapa 2 · Correcciones Automáticas Previas",
+        ])
+
+        with tab_rec:
+            if dfs_dp["acciones"].empty:
+                st.success("✅ No se detectaron problemas críticos de calidad en el archivo.")
+            else:
+                st.dataframe(dfs_dp["acciones"], use_container_width=True, hide_index=True)
+
+        with tab_col:
+            st.dataframe(dfs_dp["columnas"], use_container_width=True, hide_index=True)
+
+        with tab_fix:
+            f1, f2, f3, f4 = st.columns(4)
+            n_rej = len(st.session_state["upload_rechazados_prev"])
+            f1.metric("Filas válidas listas", f"{res_dp.get('total_filas_limpias', 0):,}")
+            f2.metric("Filas a rechazar / dup.", f"{n_rej:,}")
+            f3.metric("Outliers truncados (>500 pal.)", f"{st.session_state['upload_outliers_trunc']:,}")
+            f4.metric("Texto < 3 pal. (NO_PROCESABLE)", f"{st.session_state['upload_insuf_prev']:,}")
+            if not dfs_dp["no_canonicas"].empty:
+                st.markdown("**Categorías no canónicas que se homologarán automáticamente:**")
+                st.dataframe(dfs_dp["no_canonicas"], use_container_width=True, hide_index=True)
+            st.download_button(
+                "📥 Descargar vista previa del CSV limpio (sin PII)",
+                st.session_state["upload_limpio_csv"],
+                file_name=f"limpio_{archivo.name}",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        # ── ETAPA 3: Ejecutar Limpieza + Motor IA + Resultados ──────────────
+        seccion("Etapa 3 · Ejecutar Limpieza, Categorización IA y Guardar Resultados")
+        if st.button("🚀 Limpiar, Categorizar con IA y Guardar Sesión", type="primary", use_container_width=True):
             barra_prog = st.progress(0, text="Iniciando pipeline...")
             status_txt = st.empty()
             log_box = st.empty()
@@ -332,10 +465,12 @@ def page_procesar():
                     )
                 st.cache_data.clear()
                 barra_prog.progress(1.0, text="✅ Completado")
+                status_txt.empty()
                 st.success(
                     f"✅ Pipeline completado en {resultado['duracion_segundos']:.1f}s | "
                     f"Sesión ID: {resultado['sesion_id']} | "
-                    f"{len(resultado['df_final']):,} tickets procesados"
+                    f"{len(resultado['df_final']):,} tickets procesados. "
+                    f"Ya puedes explorar los gráficos completos en **🩺 Calidad de Datos** y **🏠 Dashboard Principal**."
                 )
 
                 res = resultado["resumen"]
@@ -952,6 +1087,227 @@ def page_evolucion():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# PÁGINA: CALIDAD DE DATOS (DATA PROFILE Y ACCIONES RECOMENDADAS)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def page_data_profile(sesion_id):
+    st.title("🩺 Controles de Calidad de Datos (Data Profile)")
+    st.markdown(
+        "Perfilamiento automático en seis dimensiones: **Completitud, Unicidad, Validez/Formato, "
+        "Consistencia Taxonómica/Temporal, Calidad de Texto (outliers) y Privacidad (PII)**."
+    )
+
+    profile = cargar_data_profile_sesion(sesion_id) if sesion_id is not None else {}
+
+    with st.expander("⚡ Analizar un archivo CSV bajo demanda (sin crear sesión)", expanded=(not bool(profile))):
+        col_a, col_b = st.columns([2, 1])
+        with col_a:
+            archivo_prof = st.file_uploader("Sube un CSV para perfilar", type=["csv"], key="prof_uploader")
+        with col_b:
+            st.write("")
+            st.write("")
+            ruta_input_local = DATA_DIR / "input_tickets.csv"
+            usar_local = False
+            if ruta_input_local.exists():
+                usar_local = st.button("🔎 Perfilar input_tickets.csv", use_container_width=True)
+
+        if archivo_prof is not None and st.button("▶️ Ejecutar Data Profile", type="primary"):
+            raw_bytes = archivo_prof.getvalue()
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = str(Path(tmp_dir) / archivo_prof.name)
+                with open(tmp_path, "wb") as f:
+                    f.write(raw_bytes)
+                df_raw = cargar_csv_raw(tmp_path)
+            df_limp = limpiar_dataframe(df_raw)
+            st.session_state["profile_ondemand"] = generar_data_profile(df_raw, df_limpio=df_limp)
+            st.session_state["profile_source"] = archivo_prof.name
+        elif usar_local:
+            df_raw = cargar_csv_raw(str(ruta_input_local))
+            df_limp = limpiar_dataframe(df_raw)
+            st.session_state["profile_ondemand"] = generar_data_profile(df_raw, df_limpio=df_limp)
+            st.session_state["profile_source"] = "input_tickets.csv"
+
+    if "profile_ondemand" in st.session_state:
+        origen_sel = st.radio(
+            "Fuente del Data Profile",
+            [f"Análisis bajo demanda ({st.session_state.get('profile_source', 'CSV')})", f"Sesión activa #{sesion_id}"],
+            horizontal=True,
+        )
+        if origen_sel.startswith("Análisis"):
+            profile = st.session_state["profile_ondemand"]
+
+    if not profile or not profile.get("resumen_general"):
+        st.info(
+            "La sesión seleccionada no tiene un Data Profile almacenado. "
+            "Sube y procesa un CSV en **Procesar CSV** o usa el analizador bajo demanda arriba."
+        )
+        return
+
+    res = profile["resumen_general"]
+    tax = profile.get("taxonomia", {})
+    fmt = profile.get("controles_formato", {})
+    txt = profile.get("calidad_texto", {})
+    pii = profile.get("auditoria_pii", {})
+    dims = res.get("dimensiones_score", {})
+
+    # ── KPI Summary ────────────────────────────────────────────────────────
+    seccion("Resumen Global de Calidad")
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    score_val = float(res.get("quality_score", 0.0))
+    score_color = COLORS["accent"] if score_val >= 85 else (COLORS["warning"] if score_val >= 65 else COLORS["danger"])
+    with k1: kpi_card(f"{score_val:.1f}/100", "Quality Score", "índice global", score_color, "🏅")
+    with k2: kpi_card(f"{res.get('total_filas', 0):,}", "Filas Totales", f"{res.get('total_columnas', 0)} columnas", COLORS["primary"], "🗂️")
+    with k3: kpi_card(f"{res.get('claves_duplicadas', 0):,}", "Claves Duplicadas", f"{res.get('filas_duplicadas_exactas', 0)} filas idénticas", COLORS["secondary"], "🔁")
+    with k4: kpi_card(f"{res.get('completitud_clave_media_pct', 0):.1f}%", "Completitud Clave", "cols. obligatorias", COLORS["accent"], "✅")
+    with k5: kpi_card(f"{txt.get('outliers_mayores_max_palabras', 0):,}", "Outliers Texto", f">{txt.get('umbral_outlier_palabras', 500)} palabras", COLORS["warning"], "📏")
+    pii_antes_tot = pii.get("total_hallazgos_antes", 0)
+    pii_desp_tot = pii.get("total_hallazgos_despues")
+    pii_lbl = f"{pii_antes_tot:,} → {pii_desp_tot:,}" if pii_desp_tot is not None else f"{pii_antes_tot:,}"
+    with k6: kpi_card(pii_lbl, "Hallazgos PII", "antes → después", COLORS["accent"] if pii_desp_tot == 0 else COLORS["danger"], "🔒")
+
+    cg1, cg2 = st.columns([1, 1.5])
+    with cg1:
+        st.plotly_chart(gauge_chart(score_val, "Data Quality Score", color=score_color), use_container_width=True, key="dq_gauge")
+    with cg2:
+        if dims:
+            df_dims = pd.DataFrame({"Dimensión": list(dims.keys()), "Puntaje": list(dims.values())})
+            fig_dims = px.bar(
+                df_dims, x="Puntaje", y="Dimensión", orientation="h",
+                color="Puntaje", color_continuous_scale=[[0, "#E74C3C"], [0.7, "#E67E22"], [1, "#27AE60"]],
+                range_x=[0, 100], text="Puntaje", title="Puntaje por Dimensión de Calidad (%)",
+            )
+            fig_dims.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+            fig_dims.update_layout(
+                height=220, coloraxis_showscale=False,
+                plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                margin=dict(t=40, b=10, l=10, r=30), font={"family": "Inter"},
+            )
+            st.plotly_chart(fig_dims, use_container_width=True)
+
+    dfs = perfil_a_dataframes(profile)
+    tab_cols, tab_val, tab_pii, tab_acc = st.tabs([
+        "📋 Perfil por Columna",
+        "🔍 Validez, Taxonomía y Texto",
+        "🔒 Auditoría PII (Antes vs Después)",
+        "🛠️ Acciones Recomendadas",
+    ])
+
+    with tab_cols:
+        df_cols = dfs["columnas"]
+        if not df_cols.empty:
+            fig_comp = px.bar(
+                df_cols.sort_values("pct_completitud", ascending=True).head(25),
+                x="pct_completitud", y="columna", orientation="h",
+                color="estado_calidad",
+                color_discrete_map={"Óptimo": COLORS["accent"], "Aceptable": COLORS["warning"], "Crítico": COLORS["danger"]},
+                title="Top 25 columnas con menor completitud (%)",
+                text="pct_completitud",
+            )
+            fig_comp.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+            fig_comp.update_layout(
+                height=max(320, min(25, len(df_cols)) * 22),
+                plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                margin=dict(t=40, b=10, l=10, r=40), font={"family": "Inter"},
+            )
+            st.plotly_chart(fig_comp, use_container_width=True)
+            st.dataframe(df_cols, use_container_width=True, hide_index=True)
+
+    with tab_val:
+        c_v1, c_v2, c_v3 = st.columns(3)
+        fechas = fmt.get("fechas", {})
+        c_v1.metric("Claves formato inválido", fmt.get("claves_formato_invalido", 0))
+        c_v2.metric("Fechas Resuelta < Creada", fechas.get("inconsistencias_resuelta_menor_creada", 0))
+        c_v3.metric("Tickets en 'Otros'", f"{tax.get('tickets_otros', 0):,} ({tax.get('pct_otros_total', 0)}%)")
+
+        if fmt.get("prioridades_atipicas"):
+            st.warning(f"Prioridades fuera del dominio estándar (P1–P4): {fmt['prioridades_atipicas']}")
+        if fmt.get("estados_minuscula_inicial"):
+            st.info(f"Estados con inicial en minúscula (normalizados en limpieza): {fmt['estados_minuscula_inicial']}")
+        if fechas.get("rango_creada"):
+            st.caption(f"Rango temporal de `Creada`: **{fechas['rango_creada']}** ({fechas.get('creada_parseables', 0):,} parseables).")
+
+        if not dfs["tabla_cruzada"].empty:
+            st.markdown("**Tabla cruzada: `Tipo de Incidencia` vs vacíos en `Categoría.1` y `Descripción`**")
+            st.dataframe(dfs["tabla_cruzada"], use_container_width=True, hide_index=True)
+
+        if not dfs["no_canonicas"].empty:
+            st.markdown("**Categorías fuera del catálogo oficial y su equivalencia (`data/categorias.json`)**")
+            st.dataframe(dfs["no_canonicas"], use_container_width=True, hide_index=True)
+
+        est_desc = txt.get("estadisticos_desc_palabras", {})
+        st.markdown("**Calidad de texto y longitud de `Descripción` (palabras)**")
+        t1, t2, t3, t4, t5 = st.columns(5)
+        t1.metric("P25", est_desc.get("p25", 0))
+        t2.metric("Mediana", est_desc.get("mediana", 0))
+        t3.metric("P75", est_desc.get("p75", 0))
+        t4.metric("P95", est_desc.get("p95", 0))
+        t5.metric("Máximo", f"{est_desc.get('max', 0):,}")
+        st.caption(
+            f"Vacíos totales (Resumen y Descripción): **{txt.get('ambos_vacios', 0)}** · "
+            f"Solo adjunto `[^...]`: **{txt.get('solo_adjunto', 0)}** · "
+            f"Descripciones < 3 palabras: **{txt.get('descripciones_cortas_lt3', 0)}**."
+        )
+
+    with tab_pii:
+        antes = pii.get("antes", {})
+        despues = pii.get("despues")
+        rows_pii = []
+        for tipo, cnt_a in antes.items():
+            row = {"Tipo PII": tipo, "Antes (CSV crudo)": cnt_a}
+            if despues is not None:
+                row["Después (limpieza)"] = despues.get(tipo, 0)
+            rows_pii.append(row)
+        df_pii = pd.DataFrame(rows_pii)
+        if not df_pii.empty:
+            if despues is not None:
+                fig_pii = px.bar(
+                    df_pii.melt(id_vars="Tipo PII", var_name="Etapa", value_name="Registros"),
+                    x="Tipo PII", y="Registros", color="Etapa", barmode="group",
+                    color_discrete_map={"Antes (CSV crudo)": COLORS["danger"], "Después (limpieza)": COLORS["accent"]},
+                    title="Efectividad del Enmascaramiento PII (Ley N.° 29733)",
+                    text="Registros",
+                )
+                fig_pii.update_traces(textposition="outside")
+                fig_pii.update_layout(
+                    height=340, plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                    font={"family": "Inter"},
+                )
+                st.plotly_chart(fig_pii, use_container_width=True)
+            st.dataframe(df_pii, use_container_width=True, hide_index=True)
+
+    with tab_acc:
+        df_acc = dfs["acciones"]
+        if df_acc.empty:
+            st.success("✅ No se detectaron acciones correctivas pendientes.")
+        else:
+            st.dataframe(df_acc, use_container_width=True, hide_index=True)
+
+        d1, d2, d3 = st.columns(3)
+        d1.download_button(
+            "📥 Descargar Perfil por Columna (CSV)",
+            dfs["columnas"].to_csv(index=False).encode("utf-8-sig"),
+            file_name="data_profile_columnas.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+        d2.download_button(
+            "📥 Descargar Acciones Recomendadas (CSV)",
+            df_acc.to_csv(index=False).encode("utf-8-sig") if not df_acc.empty else b"",
+            file_name="data_profile_acciones.csv",
+            mime="text/csv",
+            use_container_width=True,
+            disabled=df_acc.empty,
+        )
+        d3.download_button(
+            "📥 Descargar Data Profile Completo (JSON)",
+            json.dumps(profile, ensure_ascii=False, indent=2).encode("utf-8"),
+            file_name="data_profile_completo.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # MAIN
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -962,6 +1318,8 @@ def main():
         page_dashboard(sesion_id, modelo_activo)
     elif pagina == "Procesar CSV":
         page_procesar()
+    elif pagina == "Calidad de Datos":
+        page_data_profile(sesion_id)
     elif pagina == "Explorar Tickets":
         page_explorar(sesion_id)
     elif pagina == "Revisar Sugerencias":

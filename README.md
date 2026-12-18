@@ -17,9 +17,10 @@ entregable/
 ├── modules/
 │   ├── __init__.py
 │   ├── config.py                    # Rutas, umbrales y configuración de logging
-│   ├── limpieza.py                  # HU-01 / HU-02: validación CSV, enmascaramiento PII y equivalencias
+│   ├── data_profile.py              # Data Profile formal, Quality Score y acciones recomendadas
+│   ├── limpieza.py                  # HU-01 / HU-02: validación CSV, enmascaramiento PII, truncado y equivalencias
 │   ├── ia_categorizacion.py         # HU-03 / HU-04 / HU-06: motor semántico, latencia y nuevas categorías
-│   ├── base_datos.py                # Persistencia SQLite, migración segura y gestión HU-09
+│   ├── base_datos.py                # Persistencia SQLite, migración segura, Data Profile y gestión HU-09
 │   ├── kpis.py                      # Cálculo de KPIs, rendimiento (<0.5s) y métricas por Grupo/Técnico
 │   └── pipeline.py                  # Orquestador del pipeline completo
 └── tests/
